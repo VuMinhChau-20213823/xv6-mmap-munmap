@@ -6,8 +6,6 @@
 //  - gop cac VMA ke nhau co cung thuoc tinh (giam so VMA, chong phan manh)
 //  - lazy allocation khi page fault
 //  - write-back trang dirty cua MAP_SHARED, sao chep VMA khi fork
-//  - fork chia se trang vat ly cua vung MAP_SHARED (cha va con cung tro vao
-//    mot dia chi vat ly) + bo dem tham chieu (reference count) cho trang
 //  - kiem tra tinh toan ven cua danh sach (VMA_DEBUG)
 
 #include "types.h"
@@ -27,52 +25,113 @@ pte_t *walk(pagetable_t, uint64, int);   // dinh nghia trong vm.c
 
 int vma_policy = VMA_BEST_FIT;           // chien luoc hien tai (doi bang syscall vmapolicy)
 
-// ---------------------------------------------------------------
-// Bo dem tham chieu (reference count) cho cac trang vat ly cua vung mmap.
-// pgref[i] = so tien trinh dang map trang vat ly thu i.
-//  - trang vua cap phat de nap vao mot VMA: ref = 1
-//  - fork chia se them 1 tien trinh: ref++
-//  - munmap / exit: ref--, chi khi ref == 0 moi tra trang ve kalloc (kfree)
-// Dung phep nguyen tu cua GCC nen khong can khoa.
-// ---------------------------------------------------------------
-#define PGREF_N ((PHYSTOP - KERNBASE) / PGSIZE)
-static int pgref[PGREF_N];
+#define NSHARED_PAGE 256
+
+static struct {
+  struct spinlock lock;
+  struct {
+    struct inode *ip;
+    uint64 offset;
+    char *mem;
+    int refs;
+  } page[NSHARED_PAGE];
+} shared_pages;
+
+void
+vma_shared_init(void)
+{
+  initlock(&shared_pages.lock, "vma shared pages");
+}
 
 static int
-pgref_idx(uint64 pa)
+is_shared_file(struct vm_area_struct *v)
 {
-  if(pa % PGSIZE || pa < KERNBASE || pa >= PHYSTOP)
-    panic("pgref_idx");
-  return (pa - KERNBASE) / PGSIZE;
+  return v->vm_file != 0 && (v->vm_flags & MAP_SHARED) != 0;
 }
 
+// Lay mot tham chieu den trang (ip, offset).
+// VMA cua ben goi dang giu file, nen inode con hieu luc.
+static char *
+shared_page_get(struct inode *ip, uint64 offset)
+{
+  char *mem;
+
+  // Hai tien trinh cung nap trang cua mot inode se lan luot qua day.
+  ilock(ip);
+  if(offset >= ip->size){
+    iunlock(ip);
+    return 0;
+  }
+
+  acquire(&shared_pages.lock);
+  for(int i = 0; i < NSHARED_PAGE; i++){
+    if(shared_pages.page[i].ip == ip &&
+       shared_pages.page[i].offset == offset){
+      shared_pages.page[i].refs++;
+      mem = shared_pages.page[i].mem;
+      release(&shared_pages.lock);
+      iunlock(ip);
+      return mem;
+    }
+  }
+  release(&shared_pages.lock);
+
+  // Lan dau nap trang. Khong giu spinlock khi doc file.
+  mem = kalloc();
+  if(mem == 0){
+    iunlock(ip);
+    return 0;
+  }
+
+  memset(mem, 0, PGSIZE);
+  uint64 remaining = ip->size - offset;
+  uint n = remaining < PGSIZE ? (uint)remaining : PGSIZE;
+  if(readi(ip, 0, (uint64)mem, offset, n) != (int)n){
+    iunlock(ip);
+    kfree(mem);
+    return 0;
+  }
+
+  // Van giu khoa inode, nen chua co ben thu hai tao cung trang.
+  acquire(&shared_pages.lock);
+  for(int i = 0; i < NSHARED_PAGE; i++){
+    if(shared_pages.page[i].refs == 0){
+      shared_pages.page[i].ip = ip;
+      shared_pages.page[i].offset = offset;
+      shared_pages.page[i].mem = mem;
+      shared_pages.page[i].refs = 1;
+      release(&shared_pages.lock);
+      iunlock(ip);
+      return mem;
+    }
+  }
+
+  release(&shared_pages.lock);
+  iunlock(ip);
+  kfree(mem);
+  return 0;
+}
+
+// Bo mot tham chieu. Chi ben cuoi cung moi giai phong RAM.
 static void
-pgref_init(void *mem)                    // trang moi: ref = 1
+shared_page_put(char *mem)
 {
-  int i = pgref_idx((uint64)mem);
-  if(pgref[i] != 0)
-    panic("pgref_init: page already referenced");
-  pgref[i] = 1;
+  acquire(&shared_pages.lock);
+  for(int i = 0; i < NSHARED_PAGE; i++){
+    if(shared_pages.page[i].mem == mem){
+      if(--shared_pages.page[i].refs == 0){
+        memset(&shared_pages.page[i], 0, sizeof(shared_pages.page[i]));
+        release(&shared_pages.lock);
+        kfree(mem);
+        return;
+      }
+      release(&shared_pages.lock);
+      return;
+    }
+  }
+  release(&shared_pages.lock);
+  panic("shared_page_put");
 }
-
-static void
-pgref_inc(uint64 pa)                     // them mot tien trinh cung dung trang
-{
-  if(__sync_add_and_fetch(&pgref[pgref_idx(pa)], 1) < 2)
-    panic("pgref_inc");
-}
-
-// Tra lai 1 tham chieu; giai phong trang vat ly khi khong con ai dung.
-static void
-vma_put_page(uint64 pa)
-{
-  int n = __sync_sub_and_fetch(&pgref[pgref_idx(pa)], 1);
-  if(n < 0)
-    panic("vma_put_page: refcount < 0");
-  if(n == 0)
-    kfree((void*)pa);
-}
-
 // ---------------------------------------------------------------
 // Tien ich
 // ---------------------------------------------------------------
@@ -353,7 +412,7 @@ vma_mmap(struct proc *p, uint64 addr, uint64 length, int prot, int flags,
 // Ghi mot trang cua MAP_SHARED ve file (cat theo kich thuoc file,
 // chia nho de khong vuot qua gioi han giao dich cua log).
 // ---------------------------------------------------------------
-static void
+static int
 vma_writeback_page(struct vm_area_struct *v, uint64 va, uint64 pa)
 {
   struct inode *ip = v->vm_file->ip;
@@ -364,22 +423,30 @@ vma_writeback_page(struct vm_area_struct *v, uint64 va, uint64 pa)
   ilock(ip);
   size = ip->size;
   iunlock(ip);
+
+  // Khong mo rong file khi dong bo phan ngoai EOF.
   if(off >= size)
-    return;
+    return 0;
+
   total = minu(PGSIZE, size - off);
 
   while(done < total){
     uint64 n = minu(total - done, max);
     int r;
+
     begin_op();
     ilock(ip);
     r = writei(ip, 0, pa + done, off + done, n);
     iunlock(ip);
     end_op();
-    if(r <= 0)
-      break;
-    done += r;
+
+    if(r != (int)n)
+      return -1;
+
+    done += n;
   }
+
+  return 0;
 }
 
 // Ghi cac trang dirty trong [s, t) ve file. Neu clean != 0 thi go
@@ -395,8 +462,8 @@ vma_flush_range(struct proc *p, struct vm_area_struct *v,
     if(pte == 0 || (*pte & PTE_V) == 0)
       continue;
     if(*pte & VMA_PTE_DIRTY){
-      vma_writeback_page(v, a, PTE2PA(*pte));
-      if(clean){
+      int written = vma_writeback_page(v, a, PTE2PA(*pte));
+      if(clean && written == 0){
         *pte &= ~(PTE_W | VMA_PTE_DIRTY);
         sfence_vma();
       }
@@ -404,19 +471,101 @@ vma_flush_range(struct proc *p, struct vm_area_struct *v,
   }
 }
 
-// Go cac trang dang map trong [s, t): write-back neu can, roi tra tham chieu.
+int
+vma_msync(struct proc *p, uint64 addr, uint64 length, int flags)
+{
+  uint64 end, cursor;
+  int result = 0;
+
+  // Ban nay chi ho tro dong bo MS_SYNC.
+  if(flags != MS_SYNC)
+    return -1;
+
+  if(addr % PGSIZE || length == 0)
+    return -1;
+
+  if(addr < MMAP_BASE || addr >= MMAP_TOP)
+    return -1;
+
+  // Kiem tra truoc khi cong va lam tron de tranh overflow.
+  if(length > MMAP_TOP - addr)
+    return -1;
+
+  end = PGROUNDUP(addr + length);
+  if(end > MMAP_TOP)
+    return -1;
+
+  // Luot 1: toan bo khoang phai duoc cac VMA bao phu.
+  // Chua ghi file trong buoc nay.
+  cursor = addr;
+  while(cursor < end){
+    struct vm_area_struct *v = vma_find(p, cursor);
+    if(v == 0)
+      return -1;
+
+    cursor = minu(v->vm_end, end);
+  }
+
+  // Luot 2: ghi cac trang dirty cua shared file mapping.
+  cursor = addr;
+  while(cursor < end){
+    struct vm_area_struct *v = vma_find(p, cursor);
+    uint64 stop = minu(v->vm_end, end);
+
+    if(vma_is_shared_rw(v)){
+      for(uint64 a = cursor; a < stop; a += PGSIZE){
+        pte_t *pte = walk(p->pagetable, a, 0);
+
+        // Trang chua fault vao RAM: khong co gi de ghi.
+        if(pte == 0 || (*pte & PTE_V) == 0)
+          continue;
+
+        if((*pte & VMA_PTE_DIRTY) == 0)
+          continue;
+
+        if(vma_writeback_page(v, a, PTE2PA(*pte)) < 0){
+          result = -1;
+          goto done;
+        }
+
+        // Lan ghi tiep theo phai fault de danh dau dirty lai.
+        *pte &= ~(PTE_W | VMA_PTE_DIRTY);
+      }
+    }
+
+    cursor = stop;
+  }
+
+done:
+  sfence_vma();
+
+  // Cac writei o tren da ket thuc giao dich.
+  // Doi commit neu filesystem van dang co giao dich.
+  log_sync();
+
+  return result;
+}
+// Giai phong cac trang vat ly dang map trong [s, t) (co write-back neu can).
 static void
-vma_unmap_pages(struct proc *p, struct vm_area_struct *v, uint64 s, uint64 t)
+vma_unmap_pages(struct proc *p, struct vm_area_struct *v,
+                uint64 s, uint64 t)
 {
   vma_flush_range(p, v, s, t, 0);
+
   for(uint64 a = s; a < t; a += PGSIZE){
     pte_t *pte = walk(p->pagetable, a, 0);
     if(pte == 0 || (*pte & PTE_V) == 0)
       continue;
-    vma_put_page(PTE2PA(*pte));          // tra 1 tham chieu (chi free khi ref == 0)
+
+    char *mem = (char *)PTE2PA(*pte);
     *pte = 0;
+    sfence_vma();
+
+    if(is_shared_file(v))
+      shared_page_put(mem);
+    else
+      kfree(mem);
   }
-  sfence_vma();
 }
 
 // ---------------------------------------------------------------
@@ -506,42 +655,6 @@ vma_unmap_all(struct proc *p)
   vma_munmap(p, MMAP_BASE, MMAP_TOP - MMAP_BASE);
 }
 
-// Cap phat 1 trang vat ly, nap noi dung (0 hoac tu file), map vao tien trinh p
-// tai dia chi a (can theo trang) va dat ref = 1. is_write: lan truy cap dau la ghi.
-static int
-vma_populate(struct proc *p, struct vm_area_struct *v, uint64 a, int is_write)
-{
-  char *mem;
-  int perm;
-
-  mem = kalloc();
-  if(mem == 0)
-    return -1;
-  memset(mem, 0, PGSIZE);
-
-  if(v->vm_file){
-    struct inode *ip = v->vm_file->ip;
-    uint64 off = v->vm_pgoff + (a - v->vm_start);
-    ilock(ip);
-    readi(ip, 0, (uint64)mem, off, PGSIZE);     // phan vuot qua EOF van la 0
-    iunlock(ip);
-  }
-
-  perm = prot_to_pte(v->vm_prot);
-  if(vma_is_shared_rw(v)){
-    if(is_write)
-      perm |= VMA_PTE_DIRTY;                    // ghi ngay: danh dau dirty
-    else
-      perm &= ~PTE_W;                           // doc truoc: map read-only
-  }
-  if(mappages(p->pagetable, a, PGSIZE, (uint64)mem, perm) != 0){
-    kfree(mem);
-    return -1;
-  }
-  pgref_init(mem);
-  return 0;
-}
-
 // ---------------------------------------------------------------
 // Lazy allocation: duoc goi tu usertrap (scause 12/13/15) va tu
 // walkaddr (scause = 0, nghia la doc).
@@ -553,6 +666,7 @@ vma_fault(struct proc *p, uint64 va, uint64 scause)
   struct vm_area_struct *v;
   pte_t *pte;
   uint64 a;
+  char *mem;
   int need, is_write = 0;
 
   if(va >= MAXVA)
@@ -580,19 +694,63 @@ vma_fault(struct proc *p, uint64 va, uint64 scause)
     }
     return -1;
   }
+  // BƯỚC 1: XIN RAM VẬT LÝ
+  if(is_shared_file(v)){
+    uint64 offset = v->vm_pgoff + (a - v->vm_start);
+    mem = shared_page_get(v->vm_file->ip, offset);
+    if(mem == 0)
+      return -1;
+  } else {
+    mem = kalloc();
+    if(mem == 0)
+      return -1;
 
-  return vma_populate(p, v, a, is_write);
+    memset(mem, 0, PGSIZE);
+    if(v->vm_file){
+      struct inode *ip = v->vm_file->ip;
+      uint64 offset = v->vm_pgoff + (a - v->vm_start);
+
+      ilock(ip);
+      if(offset >= ip->size){
+        iunlock(ip);
+        kfree(mem);
+        return -1;
+      }
+
+      uint64 remaining = ip->size - offset;
+      uint n = remaining < PGSIZE ? (uint)remaining : PGSIZE;
+      int bytes = readi(ip, 0, (uint64)mem, offset, n);
+      iunlock(ip);
+
+      if(bytes != (int)n){
+        kfree(mem);
+        return -1;
+      }
+    }
+  }
+// BƯỚC 3: ÁNH XẠ ĐỊA CHỈ ẢO VỚI RAM VẬT LÝ
+  int perm = prot_to_pte(v->vm_prot);
+  if(vma_is_shared_rw(v)){
+    if(is_write)
+      perm |= VMA_PTE_DIRTY;                    // ghi ngay: danh dau dirty
+    else
+      perm &= ~PTE_W;                           // doc truoc: map read-only
+  }
+  if(mappages(p->pagetable, a, PGSIZE, (uint64)mem, perm) != 0){
+    if(is_shared_file(v))
+      shared_page_put(mem);
+    else
+      kfree(mem);
+    return -1;
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------
 // fork: sao chep danh sach VMA (giu nguyen thu tu dia chi).
-//  - MAP_SHARED (VMA_SHARE_PAGES = 1): cha va con CUNG TRO VAO MOT TRANG VAT LY.
-//      + trang chua co mat o cha duoc nap truoc (anonymous: trang 0; file: doc
-//        tu file) de moi trang cua vung deu duoc chia se ngay tu luc fork;
-//      + moi trang vat ly duoc tang bo dem tham chieu (pgref_inc);
-//      + vung co file va ghi duoc: con map read-only va co bit dirty rieng,
-//        de ghi cua con duoc ghi ve file khi con munmap / exit.
-//  - MAP_PRIVATE: van sao chep rieng tung trang da co mat.
+//  - MAP_PRIVATE / anonymous: sao chep cac trang da co mat
+//  - MAP_SHARED co file: ghi cac trang dirty cua cha ve file, con se
+//    lazy-fault doc lai tu file (chua chia se trang vat ly)
 // Phai goi KHI KHONG giu spinlock (co the ngu khi truy cap file).
 // ---------------------------------------------------------------
 int
@@ -615,35 +773,10 @@ vma_fork(struct proc *p, struct proc *np)
     if(tail) tail->vm_next = nv; else np->vma_head = nv;
     tail = nv;
 
-    if(pv->vm_prot == 0)                        // PROT_NONE: khong co gi de chia se / sao chep
-      continue;
-
-    if(VMA_SHARE_PAGES && (pv->vm_flags & MAP_SHARED)){
-      for(uint64 a = pv->vm_start; a < pv->vm_end; a += PGSIZE){
-        pte_t *pte = walk(p->pagetable, a, 0);
-        uint64 pa;
-        int perm;
-        if(pte == 0 || (*pte & PTE_V) == 0){
-          if(vma_populate(p, pv, a, 0) < 0)     // nap truoc o cha de co trang chung
-            goto bad;
-          pte = walk(p->pagetable, a, 0);
-        }
-        pa = PTE2PA(*pte);
-        perm = *pte & (PTE_R | PTE_W | PTE_X | PTE_U);
-        if(vma_is_shared_rw(pv))
-          perm &= ~PTE_W;                       // con tu theo doi dirty cua minh
-        if(mappages(np->pagetable, a, PGSIZE, pa, perm) != 0)
-          goto bad;
-        pgref_inc(pa);                          // them 1 tien trinh dung trang nay
-      }
-      continue;
-    }
-
-    if(pv->vm_file && (pv->vm_flags & MAP_SHARED)){   // chi khi VMA_SHARE_PAGES = 0
+    if(pv->vm_file && (pv->vm_flags & MAP_SHARED)){
       vma_flush_range(p, pv, pv->vm_start, pv->vm_end, 1);
       continue;
     }
-
     for(uint64 a = pv->vm_start; a < pv->vm_end; a += PGSIZE){
       pte_t *pte = walk(p->pagetable, a, 0);
       char *mem;
@@ -658,7 +791,6 @@ vma_fork(struct proc *p, struct proc *np)
         kfree(mem);
         goto bad;
       }
-      pgref_init(mem);
     }
   }
   vma_check(np);

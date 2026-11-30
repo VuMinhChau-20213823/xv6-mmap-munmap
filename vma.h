@@ -22,11 +22,6 @@
 // Bit "dirty" phan mem (dung bit RSW trong PTE) cho MAP_SHARED + PROT_WRITE
 #define VMA_PTE_DIRTY (1L << 8)
 
-// 1 = fork CHIA SE trang vat ly cua vung MAP_SHARED giua cha va con
-//     (dung bo dem tham chieu trang trong vma.c);
-// 0 = hanh vi cu: sao chep rieng tung trang.
-#define VMA_SHARE_PAGES 1
-
 // 1 = sau moi mmap / munmap / fork, kiem tra tinh toan ven cua danh sach VMA
 // (sap xep, khong chong lan, can theo trang, dung so luong) va panic neu sai.
 // Dat 0 de tat.
