@@ -875,7 +875,7 @@ vma_fault(struct proc *p, uint64 va, uint64 scause)
       kfree(mem);
     return -1;
   }
-  if(strncmp(p->name, "lazyfault", sizeof(p->name)) == 0)
+  if(strncmp(p->name, "lazyfault", sizeof(p->name)) == 0 || strncmp(p->name, "twommap", sizeof(p->name)) == 0)
     printk("[PAGE MAP] pid=%d VA=%p -> PA=%p size=%d bytes\n",
            p->pid, (void *)a, (void *)mem, PGSIZE);
   return 0;
