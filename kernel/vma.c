@@ -563,8 +563,8 @@ vma_writeback_page(struct vm_area_struct *v, uint64 va, uint64 pa)
   return 0;
 }
 
-// Ghi cac trang dirty trong [s, t) ve file. Neu clean != 0 thi go
-// quyen ghi + bit dirty de lan ghi sau se bao fault lai.
+// Khi giu lai mapping, chi xoa D sau khi ghi thanh cong.
+// Giu nguyen quyen W de phan cung tu dat lai D khi ghi tiep.
 static void
 vma_flush_range(struct proc *p, struct vm_area_struct *v,
                 uint64 s, uint64 t, int clean)
@@ -575,10 +575,10 @@ vma_flush_range(struct proc *p, struct vm_area_struct *v,
     pte_t *pte = walk(p->pagetable, a, 0);
     if(pte == 0 || (*pte & PTE_V) == 0)
       continue;
-    if(*pte & VMA_PTE_DIRTY){
+    if(*pte & PTE_D){
       int written = vma_writeback_page(v, a, PTE2PA(*pte));
       if(clean && written == 0){
-        *pte &= ~(PTE_W | VMA_PTE_DIRTY);
+        *pte &= ~PTE_D;
         sfence_vma();
       }
     }
@@ -634,7 +634,7 @@ vma_msync(struct proc *p, uint64 addr, uint64 length, int flags)
         if(pte == 0 || (*pte & PTE_V) == 0)
           continue;
 
-        if((*pte & VMA_PTE_DIRTY) == 0)
+        if((*pte & PTE_D) == 0)
           continue;
 
         if(vma_writeback_page(v, a, PTE2PA(*pte)) < 0){
@@ -642,8 +642,8 @@ vma_msync(struct proc *p, uint64 addr, uint64 length, int flags)
           goto done;
         }
 
-        // Lan ghi tiep theo phai fault de danh dau dirty lai.
-        *pte &= ~(PTE_W | VMA_PTE_DIRTY);
+        // Phan cung se dat lai D o lan ghi tiep theo.
+        *pte &= ~PTE_D;
       }
     }
 
@@ -795,7 +795,7 @@ vma_fault(struct proc *p, uint64 va, uint64 scause)
   pte_t *pte;
   uint64 a;
   char *mem;
-  int need, is_write = 0;
+  int need;
 
   if(va >= MAXVA)
     return -1;
@@ -804,7 +804,7 @@ vma_fault(struct proc *p, uint64 va, uint64 scause)
     return -1;
 
   if(scause == 12)      need = PROT_EXEC;
-  else if(scause == 15){ need = PROT_WRITE; is_write = 1; }
+  else if(scause == 15) need = PROT_WRITE;
   else                  need = PROT_READ;
   if(!(v->vm_prot & need))
     return -1;
@@ -812,16 +812,9 @@ vma_fault(struct proc *p, uint64 va, uint64 scause)
   a = PGROUNDDOWN(va);
   pte = walk(p->pagetable, a, 0);
 
-  if(pte && (*pte & PTE_V)){
-    // Trang da co mat: chi hop le khi la lan ghi dau tien vao trang
-    // MAP_SHARED (da map read-only de theo doi dirty).
-    if(is_write && vma_is_shared_rw(v) && !(*pte & PTE_W)){
-      *pte |= PTE_W | VMA_PTE_DIRTY;
-      sfence_vma();
-      return 0;
-    }
+  if(pte && (*pte & PTE_V))
     return -1;
-  }
+
   // BƯỚC 1: XIN RAM VẬT LÝ
   if(v->anon){
     mem = anon_page(p, v, a);
@@ -860,14 +853,8 @@ vma_fault(struct proc *p, uint64 va, uint64 scause)
       }
     }
   }
-// BƯỚC 3: ÁNH XẠ ĐỊA CHỈ ẢO VỚI RAM VẬT LÝ
+  // Cap quyen theo VMA ngay tu dau. PTE_D ban dau bang 0.
   int perm = prot_to_pte(v->vm_prot);
-  if(vma_is_shared_rw(v)){
-    if(is_write)
-      perm |= VMA_PTE_DIRTY;                    // ghi ngay: danh dau dirty
-    else
-      perm &= ~PTE_W;                           // doc truoc: map read-only
-  }
   if(mappages(p->pagetable, a, PGSIZE, (uint64)mem, perm) != 0){
     if(is_shared_file(v))
       shared_page_put(mem);
