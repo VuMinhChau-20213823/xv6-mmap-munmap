@@ -17,7 +17,7 @@ main(int argc, char *argv[])
   printf("Che do: %s | MAP_ANONYMOUS (fd = -1, khong co file)\n",
          shared ? "MAP_SHARED" : "MAP_PRIVATE");
 
-  char *p = mmap(0, 2 * PG, PROT_READ | PROT_WRITE, flags, -1, 0);
+  char *p = mmap(0, 2 * PG, PROT_READ | PROT_WRITE, flags, -1, 0); // Kernel tu chon cho
   if (p == MAP_FAILED) {
     fprintf(2, "mmap anonymous failed\n");
     exit(1);
