@@ -371,6 +371,8 @@ copyout(pagetable_t pagetable, uint64 psz, uint64 dstva, char *src, uint64 len)
     if (n > len)
       n = len;
     memmove((void *)(pa0 + (dstva - va0)), src, n);
+    // The kernel used its direct mapping, bypassing the user PTE.
+    *pte |= PTE_D;
 
     len -= n;
     src += n;
