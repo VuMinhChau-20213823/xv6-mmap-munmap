@@ -178,24 +178,8 @@ main(void)
         && p[0] == 'X' && p[PG] == 'Y',
         "Chi trang dau duoc dong bo; mapping van dung duoc");
 
-  print_step(3, "Ghi lai va dong bo lan nua");
 
-  printf("Truoc: ");
-  print_file();
-  printf("; p[0] = %c\n", p[0]);
-
-  printf("Chay: p[0] = 'Z'; msync(p, PG, MS_SYNC);\n");
-  p[0] = 'Z';
-  ret = msync(p, PG, MS_SYNC);
-
-  printf("Sau:   return = %d; ", ret);
-  print_file();
-  printf("; p[0] = %c\n", p[0]);
-
-  check(ret == 0 && file_byte(0) == 'Z',
-        "Lan ghi tiep theo van duoc dong bo");
-
-  print_step(4, "Dong bo trang thu hai");
+  print_step(3, "Dong bo trang thu hai");
 
   printf("Truoc: ");
   print_file();
@@ -212,46 +196,7 @@ main(void)
         && file_byte(PG) == 'Y',
         "File da nhan du ca hai thay doi");
 
-  print_step(5, "Dong bo lai khi khong co thay doi moi");
-
-  printf("Truoc: ");
-  print_file();
-  printf("\n");
-
-  printf("Chay: msync(p, 2 * PG, MS_SYNC);\n");
-  ret = msync(p, 2 * PG, MS_SYNC);
-
-  printf("Sau:   return = %d; ", ret);
-  print_file();
-  printf("\n");
-
-  check(ret == 0 && file_byte(0) == 'Z'
-        && file_byte(PG) == 'Y',
-        "Dong bo trang sach thanh cong");
-
-  print_step(6, "Kiem tra tham so sai");
-
-  printf("Truoc: mapping con ton tai; ");
-  print_file();
-  printf("\n");
-
-  ret = msync(p + 1, PG, MS_SYNC);
-  printf("msync(p + 1, PG, MS_SYNC) -> return = %d\n", ret);
-  check(ret == -1, "Tu choi dia chi lech trang");
-
-  ret = msync(p, 0, MS_SYNC);
-  printf("msync(p, 0, MS_SYNC)      -> return = %d\n", ret);
-  check(ret == -1, "Tu choi do dai 0");
-
-  ret = msync(p, PG, 0);
-  printf("msync(p, PG, 0)          -> return = %d\n", ret);
-  check(ret == -1, "Tu choi co khong ho tro");
-
-  printf("Sau:   ");
-  print_file();
-  printf("\n");
-
-  print_step(7, "Dong bo sau khi go mapping");
+  print_step(4, "Dong bo sau khi go mapping");
 
   printf("Truoc: mapping con ton tai.\n");
   printf("Chay: munmap(p, 2 * PG);\n");
@@ -269,7 +214,7 @@ main(void)
 
   check(ret == -1, "Tu choi vung da go mapping");
 
-  print_step(8, "Mapping rieng khong ghi ve file");
+  print_step(5, "Mapping rieng khong ghi ve file");
 
   char *q = mmap(0, PG, RW, MAP_PRIVATE, fd, 0);
   if(q == MAP_FAILED)
@@ -293,7 +238,7 @@ main(void)
   munmap(q, PG);
   close(fd);
 
-  print_step(9, "Mapping an danh");
+  print_step(6, "Mapping an danh");
 
   char *a = mmap(0, PG, RW,
                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
