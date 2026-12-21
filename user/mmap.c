@@ -20,6 +20,14 @@ main(int argc, char *argv[])
     fprintf(2, "Chua tao file. Tao file truoc VD: echo hello > twoproc.txt\n");
     exit(1);
   }
+  char buf[100];
+  int n = read(fd, buf, sizeof(buf) - 1);
+  if (n < 0) {
+    fprintf(2, "read failed\n");
+    exit(1);
+  }
+  buf[n] = 0;
+  printf("Noi dung file ban dau (truoc khi sua): %s", buf);
 
   char *p = mmap(0, 1, PROT_READ | PROT_WRITE, flags, fd, 0);
   if (p == MAP_FAILED) {
@@ -46,8 +54,8 @@ main(int argc, char *argv[])
     fprintf(2, "cannot reopen file\n");
     exit(1);
   }
-  char buf[100];
-  int n = read(fd, buf, sizeof(buf) - 1);
+  //char buf[100];
+  n = read(fd, buf, sizeof(buf) - 1);
   close(fd);
   if (n < 0) {
     fprintf(2, "read failed\n");
