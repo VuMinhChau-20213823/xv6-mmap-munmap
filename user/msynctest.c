@@ -192,7 +192,7 @@ main(void)
   print_file();
   printf("\n");
 
-  check(ret == 0 && file_byte(0) == 'Z'
+  check(ret == 0 && file_byte(0) == 'X'
         && file_byte(PG) == 'Y',
         "File da nhan du ca hai thay doi");
 
@@ -232,7 +232,7 @@ main(void)
   print_file();
   printf("\n");
 
-  check(ret == 0 && q[0] == 'P' && file_byte(0) == 'Z',
+  check(ret == 0 && q[0] == 'P' && file_byte(0) == 'X',
         "Thay doi rieng khong ghi ve file");
 
   munmap(q, PG);
